@@ -1,0 +1,178 @@
+
+import { GoogleGenAI, Type } from "@google/genai";
+import { Item, MatchSuggestion, Claim } from "../types";
+
+function parseDataUrl(dataUrl: string) {
+  const matches = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  if (!matches) return null;
+  return { mimeType: matches[1], data: matches[2] };
+}
+
+export const GeminiService = {
+  findMatches: async (lostItem: Item, foundItems: Item[]): Promise<MatchSuggestion[]> => {
+    if (!process.env.API_KEY) return [];
+    if (foundItems.length === 0) return [];
+
+    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const priorityCandidates = foundItems
+      .filter(item => 
+        item.category === lostItem.category || 
+        item.location.toLowerCase().includes(lostItem.location.toLowerCase().split(' ')[0])
+      )
+      .slice(0, 8);
+
+    const parts: any[] = [];
+    const foundItemsContext = priorityCandidates.map(item => ({
+      id: item.id,
+      title: item.title,
+      description: item.description,
+      category: item.category,
+      location: item.location,
+      date: item.date
+    }));
+
+    const textPrompt = `
+      You are an advanced UniRecover Campus Security AI. Identify matches between a LOST item and FOUND items.
+      Analyze both textual and visual evidence.
+      LOST ITEM: ${lostItem.title} - ${lostItem.description}
+      CANDIDATES: ${JSON.stringify(foundItemsContext)}
+      Return a JSON array of objects with itemId, confidence (0-1), and reason.
+    `;
+
+    parts.push({ text: textPrompt });
+
+    if (lostItem.imageUrl) {
+      const parsed = parseDataUrl(lostItem.imageUrl);
+      if (parsed) parts.push({ inlineData: { mimeType: parsed.mimeType, data: parsed.data } });
+    }
+
+    priorityCandidates.forEach((item) => {
+      if (item.imageUrl) {
+        const parsed = parseDataUrl(item.imageUrl);
+        if (parsed) {
+          parts.push({ text: `IMAGE OF FOUND ITEM (ID: ${item.id}):` });
+          parts.push({ inlineData: { mimeType: parsed.mimeType, data: parsed.data } });
+        }
+      }
+    });
+
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3-flash-preview',
+        contents: [{ parts }],
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                itemId: { type: Type.STRING },
+                confidence: { type: Type.NUMBER },
+                reason: { type: Type.STRING }
+              },
+              required: ["itemId", "confidence", "reason"]
+            }
+          }
+        }
+      });
+
+      return JSON.parse(response.text || "[]");
+    } catch (error) {
+      console.error("Match Error:", error);
+      return [];
+    }
+  },
+
+  analyzeClaim: async (item: Item, claim: Claim): Promise<{ score: number; reasoning: string }> => {
+    if (!process.env.API_KEY) return { score: 0, reasoning: "System Offline: API Key Missing" };
+
+    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const parts: any[] = [];
+
+    const prompt = `
+      Institutional Security Analysis Protocol.
+      Compare the following ITEM details against the student's CLAIM statement.
+      
+      ITEM: "${item.title}" - "${item.description}" at ${item.location}
+      CLAIMANT STATEMENT: "${claim.message}"
+      
+      Evaluate the likelihood that this claimant is the legitimate owner. 
+      Look for "Secret Details" or specific markers mentioned in the claim that match the item's private description.
+      If images are provided, cross-reference visual attributes.
+      
+      Return JSON with 'score' (0-100) and 'reasoning' (a concise 2-sentence summary).
+    `;
+
+    parts.push({ text: prompt });
+
+    if (item.imageUrl) {
+      const parsed = parseDataUrl(item.imageUrl);
+      if (parsed) {
+        parts.push({ text: "Official Item Record Image:" });
+        parts.push({ inlineData: { mimeType: parsed.mimeType, data: parsed.data } });
+      }
+    }
+
+    if (claim.verificationPhotoUrl) {
+      const parsed = parseDataUrl(claim.verificationPhotoUrl);
+      if (parsed) {
+        parts.push({ text: "Claimant Identity Verification Photo:" });
+        parts.push({ inlineData: { mimeType: parsed.mimeType, data: parsed.data } });
+      }
+    }
+
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3-pro-preview',
+        contents: [{ parts }],
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              score: { type: Type.NUMBER },
+              reasoning: { type: Type.STRING }
+            },
+            required: ["score", "reasoning"]
+          },
+          thinkingConfig: { thinkingBudget: 4000 }
+        }
+      });
+
+      return JSON.parse(response.text || '{"score": 0, "reasoning": "Analysis failed."}');
+    } catch (error) {
+      console.error("Claim Analysis Error:", error);
+      return { score: 0, reasoning: "Verification engine encountered a processing error." };
+    }
+  },
+
+  enhanceDescription: async (rawDescription: string): Promise<string> => {
+    if (!process.env.API_KEY) return rawDescription;
+    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3-flash-preview',
+        contents: `Professionalize this lost/found item description: "${rawDescription}"`,
+      });
+      return response.text || rawDescription;
+    } catch (e) {
+      return rawDescription;
+    }
+  },
+
+  generateOfficialInstructions: async (item: Item): Promise<string> => {
+    if (!process.env.API_KEY) return "Please visit the Security Hub with your ID for collection.";
+    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    try {
+      const prompt = `Write a professional, concise security instruction message for a student whose item ("${item.title}") has been found or verified. Tell them it is held at the "Main Campus Security Hub" and they need their "Institutional ID". Include a polite note about the hours (9 AM - 6 PM). Maximum 2 sentences.`;
+      const response = await ai.models.generateContent({
+        model: 'gemini-3-flash-preview',
+        contents: prompt,
+      });
+      return response.text || "Please visit the Security Hub with your ID for collection.";
+    } catch (e) {
+      return "Please visit the Security Hub with your ID for collection.";
+    }
+  }
+};
